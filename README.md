@@ -7,6 +7,8 @@
 
 **Instructor:** Jason Bryer, Ph.D. | **Term:** Fall 2026
 
+**🌐 Live report:** [View the interactive report](https://sarahcunyms2026-source.github.io/DATA606-Final-Project-NYC-Urban-Heat/DATA606_Final_Project_NYC_Urban_Heat.html)
+
 ## Overview
 Extreme heat is the deadliest weather hazard in New York City, and its burden is not distributed evenly. This project examines whether tree-canopy coverage and median household income are associated with land surface temperature across 2,190 NYC census tracts.
 
@@ -23,7 +25,7 @@ Welch two-sample t-test, multiple linear regression, and robustness checks: vari
 | File | Description |
 |------|-------------|
 | `DATA606_Final_Project_NYC_Urban_Heat.Rmd` | R Markdown source code |
-| `DATA606_Final_Project_NYC_Urban_Heat.html` | Knitted report with interactive maps (download and open in a browser) |
+| `DATA606_Final_Project_NYC_Urban_Heat.html` | Knitted report with interactive maps ([view live](https://sarahcunyms2026-source.github.io/DATA606-Final-Project-NYC-Urban-Heat/DATA606_Final_Project_NYC_Urban_Heat.html)) |
 | `Abdelrahman_DATA606_Slides.pptx` | Presentation slides |
 | `Abdelrahman_DATA606_Abstract.pdf` | Project abstract |
 | `nyc_heat_tracts_snapshot.csv` | Tract-level data |
