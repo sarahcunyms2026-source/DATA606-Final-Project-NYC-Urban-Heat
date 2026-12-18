@@ -1,0 +1,615 @@
+---
+title: "Urban Heat Inequality in New York City: Tree Canopy, Neighborhood Income, and Land Surface Temperature"
+author: "Sarah Abdelrahman"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+    highlight: tango
+    mathjax: null
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE,
+                      fig.width = 8, fig.height = 4.5, fig.align = "center")
+```
+
+```{r load-data}
+# load data
+
+library(jsonlite)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(broom)
+library(knitr)
+library(scales)
+library(sf)
+library(patchwork)
+library(leaflet)     # interactive maps
+library(htmltools)
+
+# ArcGIS FeatureServer layer: NYC_HVI_Sampat, Layer 1 (tracts_with_canopy)
+base_url <- paste0("https://services2.arcgis.com/IsDCghZ73NgoYoz5/ArcGIS/rest/",
+                   "services/NYC_HVI_Sampat/FeatureServer/1/query")
+
+# To keep the analysis reproducible, the first knit downloads the layer and
+# saves a local CSV snapshot. Later knits read the snapshot instead of the API.
+snapshot <- "nyc_heat_tracts_snapshot.csv"
+
+if (file.exists(snapshot)) {
+  raw <- read.csv(snapshot, colClasses = c(GEOID = "character"))
+} else {
+  ids <- fromJSON(paste0(base_url, "?where=1%3D1&returnIdsOnly=true&f=json"))$objectIds
+  batches <- split(sort(ids), ceiling(seq_along(ids) / 150))
+  fields <- "OBJECTID,GEOID,BoroName,NTAName,MEAN,canopy2017,med_income"
+  raw <- bind_rows(lapply(batches, function(b) {
+    url <- paste0(base_url,
+                  "?objectIds=", paste(b, collapse = ","),
+                  "&outFields=", fields,
+                  "&returnGeometry=false&f=json")
+    fromJSON(url)$features$attributes
+  }))
+  write.csv(raw, snapshot, row.names = FALSE)
+}
+
+# Tract boundaries for the maps (downloaded once, then read from a local GeoJSON)
+geo_snapshot <- "nyc_heat_tracts_geometry.geojson"
+
+if (file.exists(geo_snapshot)) {
+  tracts_geo <- st_read(geo_snapshot, quiet = TRUE)
+} else {
+  ids <- fromJSON(paste0(base_url, "?where=1%3D1&returnIdsOnly=true&f=json"))$objectIds
+  batches <- split(sort(ids), ceiling(seq_along(ids) / 150))
+  tracts_geo <- do.call(rbind, lapply(batches, function(b) {
+    st_read(paste0(base_url,
+                   "?objectIds=", paste(b, collapse = ","),
+                   "&outFields=GEOID&outSR=4326&geometryPrecision=5&f=geojson"),
+            quiet = TRUE)
+  }))
+  st_write(tracts_geo, geo_snapshot, quiet = TRUE)
+}
+tracts_geo <- tracts_geo %>%
+  mutate(tract_id = as.character(GEOID)) %>%
+  select(tract_id)
+
+# Cleaning rules (same as in my proposal):
+#  - drop records with a missing tract ID and keep one record per tract
+#  - complete-case filter: temperature finite, canopy finite and within 0-100%,
+#    income finite and greater than 0
+boroughs <- c("Bronx", "Brooklyn", "Manhattan", "Queens", "Staten Island")
+
+heat <- raw %>%
+  mutate(GEOID = as.character(GEOID)) %>%
+  filter(!is.na(GEOID), GEOID != "") %>%
+  distinct(GEOID, .keep_all = TRUE) %>%
+  transmute(tract_id          = GEOID,
+            borough           = factor(BoroName, levels = boroughs),  # Bronx = reference level
+            neighborhood      = NTAName,
+            surface_temp_c    = MEAN,
+            tree_canopy_pct   = canopy2017,
+            median_income_usd = med_income) %>%
+  filter(is.finite(surface_temp_c),
+         is.finite(tree_canopy_pct), tree_canopy_pct >= 0, tree_canopy_pct <= 100,
+         is.finite(median_income_usd), median_income_usd > 0,
+         !is.na(borough)) %>%
+  mutate(income_10k   = median_income_usd / 10000,
+         canopy_group = factor(ifelse(tree_canopy_pct >= median(tree_canopy_pct),
+                                      "High canopy", "Low canopy"),
+                               levels = c("Low canopy", "High canopy")))
+
+n_raw   <- nrow(raw)
+n_clean <- nrow(heat)
+stopifnot(n_clean >= 20, !anyDuplicated(heat$tract_id))
+
+# ---- Models and tests (computed here so the abstract can cite them) ----
+t_res   <- t.test(surface_temp_c ~ canopy_group, data = heat)   # Welch two-sample t-test
+grp_means <- heat %>% group_by(canopy_group) %>%
+  summarise(mean_lst = mean(surface_temp_c), .groups = "drop")
+
+m_simple <- lm(surface_temp_c ~ tree_canopy_pct, data = heat)
+m_multi  <- lm(surface_temp_c ~ tree_canopy_pct + income_10k, data = heat)
+m_boro   <- lm(surface_temp_c ~ tree_canopy_pct + income_10k + borough, data = heat)
+
+s_simple <- tidy(m_simple, conf.int = TRUE)
+s_multi  <- tidy(m_multi,  conf.int = TRUE)
+s_boro   <- tidy(m_boro,   conf.int = TRUE)
+g_simple <- glance(m_simple)
+g_multi  <- glance(m_multi)
+g_boro   <- glance(m_boro)
+
+r_canopy <- cor(heat$surface_temp_c, heat$tree_canopy_pct)
+r_income <- cor(heat$surface_temp_c, heat$income_10k)
+
+# ---- Diagnostics and robustness checks promised in the proposal ----
+# Multicollinearity: with two predictors, VIF = 1 / (1 - r^2)
+r_pred <- cor(heat$tree_canopy_pct, heat$income_10k)
+vif    <- 1 / (1 - r_pred^2)
+
+# Influential points: Cook's distance above 4/n, then refit without them
+cooks      <- cooks.distance(m_multi)
+cook_cut   <- 4 / n_clean
+n_infl     <- sum(cooks > cook_cut)
+m_noinfl   <- lm(surface_temp_c ~ tree_canopy_pct + income_10k, data = heat[cooks <= cook_cut, ])
+s_noinfl   <- tidy(m_noinfl, conf.int = TRUE)
+infl_df    <- heat %>% mutate(influential = cooks > cook_cut)
+infl_sum   <- infl_df %>% group_by(influential) %>%
+  summarise(lst = mean(surface_temp_c), canopy = mean(tree_canopy_pct),
+            income = median(median_income_usd), .groups = "drop")
+infl_boro  <- sort(table(infl_df$borough[infl_df$influential]), decreasing = TRUE)
+
+# Cluster-robust standard errors by neighborhood (canopy appears to be measured
+# at the neighborhood level, so tracts in the same neighborhood are not independent)
+cluster_se <- function(model, cluster) {
+  X <- model.matrix(model); u <- residuals(model)
+  n <- nrow(X); k <- ncol(X); G <- length(unique(cluster))
+  bread <- solve(crossprod(X))
+  meat  <- Reduce(`+`, lapply(split(seq_len(n), cluster), function(idx) {
+    s <- crossprod(X[idx, , drop = FALSE], u[idx]); s %*% t(s)
+  }))
+  V <- (G / (G - 1)) * ((n - 1) / (n - k)) * bread %*% meat %*% bread
+  list(se = sqrt(diag(V)), G = G)
+}
+cl     <- cluster_se(m_multi, heat$neighborhood)
+s_cl   <- s_multi %>%
+  mutate(std.error = cl$se, statistic = estimate / std.error,
+         p.value = 2 * pt(-abs(statistic), df = cl$G - 1))
+
+# Spatial autocorrelation of the residuals: Moran's I with a permutation test
+# (neighbors = tracts within 100 ft of each other, row-standardized weights)
+moran_geo <- tracts_geo %>%
+  inner_join(tibble(tract_id = heat$tract_id, resid = residuals(m_multi)), by = "tract_id") %>%
+  st_transform(2263)
+nb <- st_is_within_distance(moran_geo, moran_geo, dist = 100)
+nb <- lapply(seq_along(nb), function(i) setdiff(nb[[i]], i))
+W  <- Matrix::sparseMatrix(i = rep(seq_along(nb), lengths(nb)), j = unlist(nb),
+                           x = unlist(lapply(nb, function(j) rep(1 / length(j), length(j)))),
+                           dims = c(length(nb), length(nb)))
+moran_I <- function(x) { z <- x - mean(x); (length(x) / sum(W)) * sum(z * as.vector(W %*% z)) / sum(z^2) }
+I_obs  <- moran_I(moran_geo$resid)
+set.seed(606)
+I_perm <- replicate(999, moran_I(sample(moran_geo$resid)))
+p_moran <- (sum(I_perm >= I_obs) + 1) / (length(I_perm) + 1)
+
+# small helpers for inline reporting
+f2   <- function(x) formatC(x, format = "f", digits = 2)
+f3   <- function(x) formatC(x, format = "f", digits = 3)
+fp   <- function(p) ifelse(p < 0.001, "< 0.001", paste("=", formatC(p, format = "f", digits = 3)))
+coef_of <- function(tbl, term, col = "estimate") tbl[[col]][tbl$term == term]
+sig_word <- function(p) ifelse(p < 0.05, "statistically significant", "not statistically significant")
+p_txt <- function(p) ifelse(p < 0.001, "< 0.001", formatC(p, format = "f", digits = 3))
+
+# readable labels for regression tables
+term_labels <- c("(Intercept)"          = "Intercept",
+                 "tree_canopy_pct"      = "Tree canopy (%)",
+                 "income_10k"           = "Median household income ($10k)",
+                 "boroughBrooklyn"      = "Brooklyn (vs. Bronx)",
+                 "boroughManhattan"     = "Manhattan (vs. Bronx)",
+                 "boroughQueens"        = "Queens (vs. Bronx)",
+                 "boroughStaten Island" = "Staten Island (vs. Bronx)")
+reg_table <- function(tbl, caption) {
+  tbl %>%
+    transmute(Term         = term_labels[term],
+              Estimate     = f3(estimate),
+              `Std. error` = f3(std.error),
+              `t value`    = f2(statistic),
+              `p-value`    = p_txt(p.value),
+              `95% CI`     = paste0("(", f3(conf.low), ", ", f3(conf.high), ")")) %>%
+    kable(caption = caption, align = "lrrrrr", row.names = FALSE)
+}
+fit_line <- function(g) {
+  paste0("R² = ", f3(g$r.squared), ", adjusted R² = ", f3(g$adj.r.squared),
+         ", residual SE = ", f2(g$sigma), " °C, F(", g$df, ", ", g$df.residual, ") = ",
+         f2(g$statistic), ", p ", fp(g$p.value), ", n = ", g$nobs, ".")
+}
+```
+
+### Abstract
+
+Summer heat is the deadliest weather hazard in New York City, and it does not fall evenly across neighborhoods. In this project I ask whether, across NYC census tracts, tree-canopy coverage and median household income are associated with land surface temperature. I used a publicly available ArcGIS layer that combines satellite-derived land surface temperature, 2017 tree-canopy coverage, and American Community Survey median household income for 2020 census tracts. After removing tracts with missing values, the analysis includes `r n_clean` tracts. This is an observational, cross-sectional, ecological study, so the results describe associations, not causes.
+
+Tracts with below-median canopy were on average `r f2(diff(rev(grp_means$mean_lst)))` °C hotter than tracts with above-median canopy (Welch t = `r f2(t_res$statistic)`, p `r fp(t_res$p.value)`, 95% CI for the difference `r f2(t_res$conf.int[1])` to `r f2(t_res$conf.int[2])` °C). In a multiple regression, each additional percentage point of canopy was associated with a change of `r f3(coef_of(s_multi, "tree_canopy_pct"))` °C in surface temperature, holding income constant, and each additional $10,000 of median income was associated with a change of `r f3(coef_of(s_multi, "income_10k"))` °C, holding canopy constant. However, the model explains only `r percent(g_multi$r.squared, accuracy = 0.1)` of the variation in surface temperature, and adding borough raises R² to `r percent(g_boro$r.squared, accuracy = 0.1)`. Canopy and income matter, but much of the tract-to-tract difference in heat comes from other factors such as building density, impervious surfaces, and proximity to water. The residuals are clearly clustered in space (Moran's I = `r f3(I_obs)`, permutation p `r fp(p_moran)`). Both coefficients stay significant with neighborhood-clustered standard errors. The canopy result is robust to dropping influential tracts, while the income association is much weaker without them.
+
+
+### Part 1 - Introduction
+
+Extreme heat kills more New Yorkers than any other type of severe weather, and the risk is concentrated in specific neighborhoods. The city's Heat Vulnerability Index uses surface temperature, green space, and income, among other factors, to flag the neighborhoods most at risk. Tree canopy and income are two factors that policy can influence, for example through street-tree planting. Trees cool the ground through shade and evapotranspiration, and wealthier neighborhoods have historically received more trees and parks, so I look at both together.
+
+**Research question:** Across New York City census tracts, how are tree-canopy coverage and median household income associated with land surface temperature?
+
+I test (1) whether mean surface temperature differs between low- and high-canopy tracts, and (2) whether canopy and income are each associated with surface temperature when both are in a linear regression model.
+
+### Part 2 - Data
+
+- **Source:** the public ArcGIS layer *NYC_HVI_Sampat, Layer 1 (tracts_with_canopy)*. It joins 2020 census tracts to satellite land surface temperature, 2017 tree canopy, and American Community Survey median household income. I download it with R from the ArcGIS REST API and save a CSV snapshot so the analysis is reproducible.
+- **Collection and study type:** this is a secondary analysis of existing data and an observational, cross-sectional, ecological study. It can show associations, not causes, and the results apply to tracts, not to individual people.
+- **Cases:** each case is one NYC census tract. The layer has `r n_raw` tracts. I applied the cleaning rules from my proposal: one record per tract, plus a complete-case filter (valid temperature, canopy between 0% and 100%, and income above $0). That leaves `r n_clean` tracts. Most of the `r n_raw - n_clean` dropped tracts are parks, airports, and other places with few or no residents.
+
+```{r}
+tibble(Variable = c("Land surface temperature", "Tree canopy", "Median household income",
+                    "Borough", "Canopy group"),
+       Role = c("Response", "Explanatory", "Explanatory", "Control", "Grouping"),
+       Type = c("Numerical, continuous", "Numerical, continuous", "Numerical, continuous",
+                "Categorical (5 levels)", "Categorical (2 levels)"),
+       Description = c("Mean land surface temperature of the tract (°C); source field MEAN",
+                       "Percent of land area covered by tree canopy, 2017; source field canopy2017",
+                       "Median household income in US dollars, also used in $10,000 units; source field med_income",
+                       "NYC borough; the Bronx is the reference level in regressions",
+                       "Low vs. high canopy, split at the median canopy value")) %>%
+  kable(caption = "Table 1. Variables used in the analysis")
+```
+
+### Part 3 - Exploratory data analysis
+
+```{r}
+desc <- tibble(Variable = c("Land surface temperature (°C)", "Tree canopy (%)", "Median household income ($)"),
+               raw_col  = c("MEAN", "canopy2017", "med_income"),
+               clean_col = c("surface_temp_c", "tree_canopy_pct", "median_income_usd"))
+desc %>%
+  rowwise() %>%
+  mutate(x = list(heat[[clean_col]]),
+         `Missing in full layer` = sum(is.na(raw[[raw_col]])),
+         n      = length(x),
+         Mean   = mean(x), SD = sd(x), Min = min(x),
+         Q1     = quantile(x, 0.25), Median = median(x),
+         Q3     = quantile(x, 0.75), Max = max(x)) %>%
+  ungroup() %>%
+  select(Variable, n, `Missing in full layer`, Mean, SD, Min, Q1, Median, Q3, Max) %>%
+  kable(digits = 2, format.args = list(big.mark = ","),
+        caption = "Table 2. Summary statistics for the analysis sample (missing counts are from the full layer of all tracts)")
+```
+
+```{r fig.height=3.5}
+heat %>%
+  select(`Surface temperature (°C)` = surface_temp_c,
+         `Tree canopy (%)`          = tree_canopy_pct,
+         `Median income ($10k)`     = income_10k) %>%
+  pivot_longer(everything()) %>%
+  ggplot(aes(x = value)) +
+  geom_histogram(bins = 40, fill = "#2a6f97", color = "white") +
+  facet_wrap(~ name, scales = "free") +
+  labs(title = "Figure 1. Distributions of the main variables",
+       x = NULL, y = "Number of tracts") +
+  theme_minimal()
+```
+
+Surface temperature has a long left tail, made up of a few very cool tracts beside water or large parks. Canopy is slightly right-skewed. Income is strongly right-skewed, with a spike at the Census top-code of $250,001.
+
+```{r fig.height=4}
+heat %>%
+  select(surface_temp_c,
+         `Tree canopy (%)`      = tree_canopy_pct,
+         `Median income ($10k)` = income_10k) %>%
+  pivot_longer(-surface_temp_c) %>%
+  ggplot(aes(x = value, y = surface_temp_c)) +
+  geom_point(alpha = 0.25, color = "#2a6f97") +
+  geom_smooth(method = "lm", se = TRUE, color = "#c1121f") +
+  facet_wrap(~ name, scales = "free_x") +
+  labs(title = "Figure 2. Surface temperature vs. canopy and income",
+       x = NULL, y = "Land surface temperature (°C)") +
+  theme_minimal()
+```
+
+Both relationships are negative but weak: r = `r f3(r_canopy)` for canopy and r = `r f3(r_income)` for income. Canopy and income are barely correlated with each other (r = `r f3(r_pred)`), so they capture different things.
+
+#### Interactive maps
+
+The maps below are live. You can zoom and pan, switch the basemap or the variable in the layer menu (top right), hover over a tract for its value, and click a tract to see all of its data. Tracts with no color were dropped as incomplete. The ⌂ button resets the view.
+
+```{r map-setup}
+# ---- Geometry prepared once and shared by every map ----
+# Simplify the polygons slightly (15 m tolerance) so the HTML file stays a manageable size
+map_df <- tracts_geo %>%
+  left_join(heat, by = "tract_id") %>%
+  filter(!is.na(surface_temp_c)) %>%
+  mutate(resid = residuals(m_multi)[match(tract_id, heat$tract_id)],
+         overlap = case_when(
+           surface_temp_c >= median(heat$surface_temp_c) & canopy_group == "Low canopy" ~ "Hotter + low canopy",
+           surface_temp_c >= median(heat$surface_temp_c) ~ "Hotter + high canopy",
+           canopy_group == "Low canopy" ~ "Cooler + low canopy",
+           TRUE ~ "Cooler + high canopy"),
+         overlap = factor(overlap, levels = c("Hotter + low canopy", "Hotter + high canopy",
+                                              "Cooler + low canopy", "Cooler + high canopy"))) %>%
+  st_transform(2263) %>% st_simplify(dTolerance = 50, preserveTopology = TRUE) %>%   # NY State Plane, feet
+  st_transform(4326)
+
+# Borough outlines (dissolved from all tracts) and label points
+boro_shapes <- tracts_geo %>%
+  left_join(raw %>% transmute(tract_id = as.character(GEOID), borough = BoroName),
+            by = "tract_id") %>%
+  filter(!is.na(borough)) %>%
+  st_transform(2263) %>% st_make_valid() %>%
+  group_by(borough) %>% summarise(.groups = "drop") %>%
+  st_simplify(dTolerance = 100)
+boro_lines  <- boro_shapes %>% st_boundary() %>% st_transform(4326)
+boro_labels <- boro_shapes %>% st_point_on_surface() %>% st_transform(4326)
+
+# Hover label (short) and click popup (full detail) for each tract
+hover_txt <- function(value_txt) {
+  lapply(paste0("<b>", map_df$neighborhood, "</b>, ", map_df$borough, "<br>", value_txt),
+         htmltools::HTML)
+}
+popup_txt <- with(map_df, paste0(
+  "<div style='font-size:13px; line-height:1.5'>",
+  "<b style='font-size:14px'>", neighborhood, "</b><br>",
+  "<span style='color:#666'>", borough, " &middot; Census tract ", tract_id, "</span><hr style='margin:4px 0'>",
+  "<b>Land surface temp:</b> ", f2(surface_temp_c), " &deg;C<br>",
+  "<b>Tree canopy:</b> ", f2(tree_canopy_pct), "%<br>",
+  "<b>Median household income:</b> ", dollar(median_income_usd), "<br>",
+  "<b>Canopy group:</b> ", canopy_group, "<br>",
+  "<b>Model residual:</b> ", sprintf("%+.2f", resid), " &deg;C",
+  "</div>"))
+
+# Shared map frame: basemaps, labels, borough lines, scale bar, title, reset button
+esri_labels <- paste0("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/",
+                      "World_Light_Gray_Reference/MapServer/tile/{z}/{y}/{x}")
+nyc_bbox <- list(w = -74.26, s = 40.49, e = -73.70, n = 40.92)   # NYC extent
+
+map_frame <- function(title, subtitle) {
+  leaflet(map_df, height = 620, width = "100%",
+          options = leafletOptions(minZoom = 9, maxZoom = 16)) %>%
+    addMapPane("tracts",  zIndex = 410) %>%
+    addMapPane("borders", zIndex = 420) %>%
+    addMapPane("labels",  zIndex = 430) %>%
+    addProviderTiles(providers$Esri.WorldGrayCanvas, group = "Light gray") %>%
+    addProviderTiles(providers$Esri.WorldStreetMap,  group = "Streets") %>%
+    addProviderTiles(providers$Esri.WorldImagery,    group = "Satellite") %>%
+    addTiles(urlTemplate = esri_labels, group = "Place names",
+             attribution = "Labels &copy; Esri",
+             options = tileOptions(pane = "labels")) %>%
+    addPolylines(data = boro_lines, color = "#222222", weight = 2, opacity = 0.8,
+                 group = "Borough boundaries", options = pathOptions(pane = "borders")) %>%
+    addLabelOnlyMarkers(data = boro_labels, label = ~borough, group = "Borough boundaries",
+                        labelOptions = labelOptions(noHide = TRUE, textOnly = TRUE,
+                                                    direction = "center",
+                                                    style = list("font-weight" = "bold",
+                                                                 "font-size" = "14px",
+                                                                 "color" = "#111",
+                                                                 "text-shadow" = "0 0 3px #fff, 0 0 3px #fff"))) %>%
+    addScaleBar(position = "bottomleft",
+                options = scaleBarOptions(imperial = TRUE, metric = TRUE)) %>%
+    addEasyButton(easyButton(icon = "<span style='font-size:16px'>&#8962;</span>",
+                             title = "Reset to all of NYC",
+                             onClick = JS(sprintf("function(btn, map){ map.fitBounds([[%f, %f], [%f, %f]]); }",
+                                                  nyc_bbox$s, nyc_bbox$w, nyc_bbox$n, nyc_bbox$e)))) %>%
+    addControl(html = paste0("<div style='background:rgba(255,255,255,0.92); padding:6px 10px; ",
+                             "border-radius:4px; box-shadow:0 1px 4px rgba(0,0,0,0.3); max-width:340px'>",
+                             "<b style='font-size:15px'>", title, "</b><br>",
+                             "<span style='font-size:12px; color:#444'>", subtitle, "</span></div>"),
+               position = "topleft") %>%
+    fitBounds(nyc_bbox$w, nyc_bbox$s, nyc_bbox$e, nyc_bbox$n)
+}
+
+tract_layer <- function(map, fill, group, hover) {
+  addPolygons(map, fillColor = fill, fillOpacity = 0.75, weight = 0.3, color = "#ffffff",
+              opacity = 0.8, group = group, label = hover, popup = popup_txt,
+              options = pathOptions(pane = "tracts"),
+              highlightOptions = highlightOptions(weight = 2.5, color = "#000000",
+                                                  fillOpacity = 0.9, bringToFront = TRUE),
+              labelOptions = labelOptions(textsize = "13px", direction = "auto"))
+}
+
+base_groups  <- c("Light gray", "Streets", "Satellite")
+```
+
+**Figure 3. Land surface temperature, tree canopy, and income by census tract** (switch variables in the layer menu).
+
+```{r map-variables}
+pal_temp   <- colorNumeric("inferno", map_df$surface_temp_c)
+pal_canopy <- colorNumeric("YlGn",    map_df$tree_canopy_pct)
+pal_income <- colorNumeric("Blues",   map_df$income_10k)
+
+var_groups <- c("Land surface temperature", "Tree canopy", "Median household income")
+
+map_frame("Urban heat, tree canopy &amp; income in NYC",
+          "2020 census tracts. Switch variables in the layer menu (top right).") %>%
+  tract_layer(~pal_temp(surface_temp_c), var_groups[1],
+              hover_txt(paste0("Surface temp: <b>", f2(map_df$surface_temp_c), " &deg;C</b>"))) %>%
+  tract_layer(~pal_canopy(tree_canopy_pct), var_groups[2],
+              hover_txt(paste0("Tree canopy: <b>", f2(map_df$tree_canopy_pct), "%</b>"))) %>%
+  tract_layer(~pal_income(income_10k), var_groups[3],
+              hover_txt(paste0("Median income: <b>", dollar(map_df$median_income_usd), "</b>"))) %>%
+  addLegend(pal = pal_temp, values = ~surface_temp_c, group = var_groups[1],
+            title = "Land surface<br>temperature (&deg;C)", position = "bottomright", opacity = 0.9) %>%
+  addLegend(pal = pal_canopy, values = ~tree_canopy_pct, group = var_groups[2],
+            title = "Tree canopy (%)", position = "bottomright", opacity = 0.9) %>%
+  addLegend(pal = pal_income, values = ~median_income_usd / 10000, group = var_groups[3],
+            title = "Median household<br>income ($10k)", position = "bottomright", opacity = 0.9) %>%
+  addLayersControl(baseGroups = base_groups,
+                   overlayGroups = c(var_groups, "Borough boundaries", "Place names"),
+                   options = layersControlOptions(collapsed = FALSE)) %>%
+  hideGroup(c(var_groups[2:3], "Place names"))
+```
+
+The hottest tracts form a band across southern Queens and central and eastern Brooklyn. The coolest tracts are along the waterfront, in Staten Island's Greenbelt, and in the northwest Bronx, which are also some of the areas with the most canopy. Income follows a different pattern: it is highest in Manhattan.
+
+**Figure 4. Where heat and low canopy overlap.** Each tract is compared with the city's median temperature and median canopy.
+
+```{r map-overlap}
+pal_overlap <- colorFactor(c("#c1121f", "#f4a261", "#a8dadc", "#2a9d8f"),
+                           levels = levels(map_df$overlap))
+
+map_frame("Heat &times; canopy hot spots",
+          "Red tracts are hotter than the city median <i>and</i> below the median in tree canopy.") %>%
+  tract_layer(~pal_overlap(overlap), "Heat &times; canopy",
+              hover_txt(paste0("<b>", map_df$overlap, "</b><br>",
+                               f2(map_df$surface_temp_c), " &deg;C &middot; ",
+                               f2(map_df$tree_canopy_pct), "% canopy"))) %>%
+  addLegend(pal = pal_overlap, values = ~overlap, title = "Tract category",
+            position = "bottomright", opacity = 0.9) %>%
+  addLayersControl(baseGroups = base_groups,
+                   overlayGroups = c("Heat &times; canopy", "Borough boundaries", "Place names"),
+                   options = layersControlOptions(collapsed = FALSE)) %>%
+  hideGroup("Place names")
+```
+
+```{r}
+map_df %>% st_drop_geometry() %>%
+  group_by(Borough = borough) %>%
+  summarise(`Tracts analyzed` = n(),
+            `Hot + low-canopy tracts` = sum(overlap == "Hotter + low canopy"),
+            .groups = "drop") %>%
+  tidyr::complete(Borough = factor(boroughs, levels = boroughs),
+                  fill = list(`Tracts analyzed` = 0L, `Hot + low-canopy tracts` = 0L)) %>%
+  mutate(`Share of borough's tracts` = percent(`Hot + low-canopy tracts` / `Tracts analyzed`, 0.1)) %>%
+  arrange(desc(`Hot + low-canopy tracts`)) %>%
+  kable(caption = "Table 3. Hot, low-canopy tracts by borough (all five boroughs shown)")
+```
+
+The red tracts in Figure 4 are hotter than the median and below the median in canopy, which makes them natural priority areas for tree planting. About 30% of tracts in Brooklyn and Queens fall into this group, compared with none in Staten Island (Table 3).
+
+```{r fig.height=4}
+ggplot(heat, aes(x = reorder(borough, surface_temp_c, FUN = median),
+                 y = surface_temp_c, fill = borough)) +
+  geom_boxplot(show.legend = FALSE, outlier.alpha = 0.3) +
+  labs(title = "Figure 5. Surface temperature by borough",
+       x = NULL, y = "Land surface temperature (°C)") +
+  theme_minimal()
+```
+
+### Part 4 - Inference
+
+#### 4.1 Hypothesis test: low- vs. high-canopy tracts
+
+- H~0~: μ~low~ − μ~high~ = 0. Mean surface temperature is the same in low- and high-canopy tracts.
+- H~A~: μ~low~ − μ~high~ ≠ 0.
+
+I split the tracts at the median canopy and use a Welch two-sample t-test. Each group has more than 1,000 tracts, so the sampling distribution of the difference is close to normal.
+
+```{r}
+tibble(`Mean, low canopy (°C)`  = f2(grp_means$mean_lst[1]),
+       `Mean, high canopy (°C)` = f2(grp_means$mean_lst[2]),
+       `Difference (°C)` = f2(diff(rev(grp_means$mean_lst))),
+       `t` = f2(t_res$statistic),
+       `df` = f2(t_res$parameter),
+       `p-value` = p_txt(t_res$p.value),
+       `95% CI (°C)` = paste0("(", f2(t_res$conf.int[1]), ", ", f2(t_res$conf.int[2]), ")")) %>%
+  kable(caption = "Table 4. Welch two-sample t-test of surface temperature by canopy group", align = "rrrrrrr")
+```
+
+Low-canopy tracts are `r f2(diff(rev(grp_means$mean_lst)))` °C hotter on average (t = `r f2(t_res$statistic)`, p `r fp(t_res$p.value)`, 95% CI `r f2(t_res$conf.int[1])` to `r f2(t_res$conf.int[2])` °C). The interval does not contain 0, so I reject H~0~.
+
+#### 4.2 Multiple regression: surface temperature ~ canopy + income
+
+H~0~: β~canopy~ = 0, and separately H~0~: β~income~ = 0, each holding the other variable constant (two-sided).
+
+```{r}
+reg_table(s_multi, "Table 5. Multiple linear regression of surface temperature on canopy and income")
+```
+
+- **Canopy:** each additional percentage point of canopy is associated with `r f3(coef_of(s_multi, "tree_canopy_pct"))` °C, holding income constant (95% CI `r f3(coef_of(s_multi, "tree_canopy_pct", "conf.low"))` to `r f3(coef_of(s_multi, "tree_canopy_pct", "conf.high"))`, p `r fp(coef_of(s_multi, "tree_canopy_pct", "p.value"))`).
+- **Income:** each additional $10,000 of median income is associated with `r f3(coef_of(s_multi, "income_10k"))` °C, holding canopy constant (95% CI `r f3(coef_of(s_multi, "income_10k", "conf.low"))` to `r f3(coef_of(s_multi, "income_10k", "conf.high"))`, p `r fp(coef_of(s_multi, "income_10k", "p.value"))`).
+- **R²:** `r f3(g_multi$r.squared)` (adjusted `r f3(g_multi$adj.r.squared)`). Canopy and income together explain only about `r percent(g_multi$r.squared, accuracy = 0.1)` of the tract-to-tract variation in surface temperature.
+
+```{r}
+nested <- anova(m_simple, m_multi, m_boro)
+tibble(Model = c("Canopy only", "Canopy + income", "Canopy + income + borough"),
+       `R²`          = f3(c(g_simple$r.squared, g_multi$r.squared, g_boro$r.squared)),
+       `Adjusted R²` = f3(c(g_simple$adj.r.squared, g_multi$adj.r.squared, g_boro$adj.r.squared)),
+       `Canopy coef.` = f3(c(coef_of(s_simple, "tree_canopy_pct"), coef_of(s_multi, "tree_canopy_pct"), coef_of(s_boro, "tree_canopy_pct"))),
+       `Income coef.` = c("—", f3(coef_of(s_multi, "income_10k")), f3(coef_of(s_boro, "income_10k"))),
+       `F-test vs. previous` = c("—", paste0("F = ", f2(nested$F[2:3]), ", p ", fp(nested$`Pr(>F)`[2:3])))) %>%
+  kable(caption = "Table 6. Model comparison (borough model uses the Bronx as the reference)", align = "lrrrrr")
+```
+
+Adding borough as a control raises R² to `r f3(g_boro$r.squared)`, while the canopy and income coefficients barely change (Table 6). So the associations are not just differences between boroughs.
+
+#### 4.3 Conditions and robustness
+
+```{r fig.height=7}
+diag_df <- augment(m_multi)
+
+p1 <- ggplot(diag_df, aes(.fitted, .resid)) +
+  geom_point(alpha = 0.25) + geom_hline(yintercept = 0, color = "#c1121f") +
+  labs(title = "Residuals vs. fitted", x = "Fitted values", y = "Residuals") + theme_minimal()
+p2 <- ggplot(diag_df, aes(sample = .resid)) +
+  stat_qq(alpha = 0.25) + stat_qq_line(color = "#c1121f") +
+  labs(title = "Normal Q-Q plot of residuals", x = "Theoretical", y = "Sample") + theme_minimal()
+p3 <- ggplot(diag_df, aes(.resid)) +
+  geom_histogram(bins = 40, fill = "#2a6f97", color = "white") +
+  labs(title = "Histogram of residuals", x = "Residual", y = "Count") + theme_minimal()
+p4 <- ggplot(diag_df, aes(tree_canopy_pct, .resid)) +
+  geom_point(alpha = 0.25) + geom_hline(yintercept = 0, color = "#c1121f") +
+  labs(title = "Residuals vs. canopy", x = "Tree canopy (%)", y = "Residuals") + theme_minimal()
+
+(p1 | p2) / (p3 | p4) +
+  plot_annotation(title = "Figure 6. Regression diagnostics for the canopy + income model")
+```
+
+The diagnostic plots in Figure 6 show no curvature and fairly even spread. The residuals have a heavy left tail from a few very cool tracts, which matters little with `r n_clean` cases. Canopy and income are nearly uncorrelated (VIF = `r f2(vif)`), so multicollinearity is not a concern. **Independence is the weak point**, because neighboring tracts are similar. The residual map shows this clearly:
+
+**Figure 7. Residuals from the canopy + income model** (red = hotter than predicted).
+
+```{r map-residuals}
+resid_lim <- max(abs(map_df$resid))
+pal_resid <- colorNumeric("RdBu", domain = c(-resid_lim, resid_lim), reverse = TRUE)
+
+map_frame("Where the model misses",
+          "Residuals from surface temp ~ canopy + income. Clusters of one color mean spatial autocorrelation.") %>%
+  tract_layer(~pal_resid(resid), "Model residuals",
+              hover_txt(paste0("Residual: <b>", sprintf("%+.2f", map_df$resid), " &deg;C</b><br>",
+                               "Observed ", f2(map_df$surface_temp_c), " &deg;C vs. predicted ",
+                               f2(map_df$surface_temp_c - map_df$resid), " &deg;C"))) %>%
+  addLegend(pal = pal_resid, values = c(-resid_lim, resid_lim), position = "bottomright",
+            title = "Residual (&deg;C)<br><span style='font-weight:normal'>red = hotter than predicted</span>",
+            opacity = 0.9) %>%
+  addLayersControl(baseGroups = base_groups,
+                   overlayGroups = c("Model residuals", "Borough boundaries", "Place names"),
+                   options = layersControlOptions(collapsed = FALSE)) %>%
+  hideGroup("Place names")
+```
+
+The residuals cluster in space (Moran's I = `r f3(I_obs)`, permutation p `r fp(p_moran)`). To check whether this changes the conclusions, I re-estimated the model in two ways. First, I used standard errors clustered by the `r cl$G` neighborhoods. Second, I dropped the `r n_infl` tracts with Cook's distance above 4/n.
+
+```{r}
+rob <- function(tbl, term) tbl %>% filter(term == !!term)
+bind_rows(
+  tibble(Check = "Original OLS", s = list(s_multi)),
+  tibble(Check = "Neighborhood-clustered SEs", s = list(s_cl)),
+  tibble(Check = paste0("Without ", n_infl, " influential tracts"), s = list(s_noinfl))) %>%
+  rowwise() %>%
+  mutate(`Canopy estimate (SE)` = paste0(f3(rob(s, "tree_canopy_pct")$estimate), " (", f3(rob(s, "tree_canopy_pct")$std.error), ")"),
+         `Canopy p-value` = p_txt(rob(s, "tree_canopy_pct")$p.value),
+         `Income estimate (SE)` = paste0(f3(rob(s, "income_10k")$estimate), " (", f3(rob(s, "income_10k")$std.error), ")"),
+         `Income p-value` = p_txt(rob(s, "income_10k")$p.value)) %>%
+  ungroup() %>% select(-s) %>%
+  kable(caption = "Table 7. Robustness of the canopy and income coefficients", align = "lrrrr")
+```
+
+Canopy stays significant in every version. Income stays significant with clustered standard errors, but without the influential tracts, which are mostly cool, wealthy tracts in Manhattan and Staten Island, it shrinks to `r f3(coef_of(s_noinfl, "income_10k"))` and is `r sig_word(coef_of(s_noinfl, "income_10k", "p.value"))` (p `r fp(coef_of(s_noinfl, "income_10k", "p.value"))`).
+
+### Part 5 - Conclusion
+
+Across NYC census tracts, more tree canopy and higher income are both associated with lower land surface temperature, but the evidence is much stronger for canopy. Low-canopy tracts are `r f2(diff(rev(grp_means$mean_lst)))` °C hotter on average, and each percentage point of canopy is associated with `r f3(coef_of(s_multi, "tree_canopy_pct"))` °C. Across the full canopy range of about `r round(min(heat$tree_canopy_pct))`% to `r round(max(heat$tree_canopy_pct))`%, that adds up to roughly `r f2(abs(coef_of(s_multi, "tree_canopy_pct")) * diff(range(heat$tree_canopy_pct)))` °C. The canopy result survives every robustness check, while the income result depends on a small group of influential tracts. This supports targeting tree planting in hot, low-canopy neighborhoods such as those highlighted in Figure 4.
+
+**Limitations.**
+
+1. **Observational, ecological data.** I cannot say that trees *cause* cooler surfaces, because density, roofing, and distance to water also matter. The results also don't apply to individual people.
+2. **Low R².** Canopy and income explain only about `r percent(g_multi$r.squared, accuracy = 0.1)` of the variation in surface temperature. Impervious surface and building density are likely missing variables.
+3. **Spatial dependence.** The residuals are clustered, and canopy seems to be measured at the neighborhood level (only `r n_distinct(heat$tree_canopy_pct)` distinct values). Clustered standard errors help, but a spatial regression model would be the next step.
+4. **Measurement.** Land surface temperature is not the air temperature people feel, the variables come from different years, and income is top-coded.
+
+### References
+
+1. ArcGIS. *NYC_HVI_Sampat, FeatureServer Layer 1 (tracts_with_canopy)*. Accessed November 8, 2026. https://services2.arcgis.com/IsDCghZ73NgoYoz5/ArcGIS/rest/services/NYC_HVI_Sampat/FeatureServer/1
+2. ArcGIS. *NYC_HVI_LST_2024_Sampat, FeatureServer Layer 13 (HVI_Input_LST)*.
+3. New York City Department of Health and Mental Hygiene. *Interactive Heat Vulnerability Index*. Environment & Health Data Portal.
+4. U.S. Census Bureau. *American Community Survey 5-Year Estimates*, median household income by census tract.
+5. Bryer, J. *DATA 606 Fall 2026: Project Instructions*. https://fall2026.data606.net/assignments/project.html
+6. Esri. *World Light Gray Canvas*, *World Street Map*, and *World Imagery* basemaps. Sources: Esri, HERE, Garmin, OpenStreetMap contributors, and the GIS user community.
+7. Cheng, J., Schloerke, B., Karambelkar, B., & Xie, Y. *leaflet: Create Interactive Web Maps with the JavaScript 'Leaflet' Library*. R package.
+8. Diez, D., Çetinkaya-Rundel, M., & Barr, C. *OpenIntro Statistics* (4th ed.). OpenIntro.
+
+### Appendix
+
+The full R code is in the .Rmd file, and you can expand it below.
+
+<details>
+<summary><b>Show full R code</b></summary>
+
+```{r appendix-code, ref.label = setdiff(knitr::all_labels(), c("setup", "appendix-code")), echo = TRUE, eval = FALSE}
+```
+
+</details>
