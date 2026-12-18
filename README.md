@@ -3,9 +3,9 @@
 
 **Author:** Sarah Abdelrahman
 
-**Course:** DATA 606 – Statistics and Probability, CUNY School of Professional Studies
+**Course:** DATA 606 – Statistics and Probability, CUNY School of Professional Studies | **Term:** Fall 2026
 
-**Instructor:** Jason Bryer, Ph.D. | **Term:** Fall 2026
+**Instructor:** Jason Bryer, Ph.D. 
 
 **🌐 Live report:** [View the interactive report](https://sarahcunyms2026-source.github.io/DATA606-Final-Project-NYC-Urban-Heat/DATA606_Final_Project_NYC_Urban_Heat.html)
 
