@@ -2,7 +2,9 @@
 ### Tree Canopy, Neighborhood Income, and Land Surface Temperature
 
 **Author:** Sarah Abdelrahman
-**Course:** DATA 606 – Statistics and Probability, CUNY School of Professional Studies  
+
+**Course:** DATA 606 – Statistics and Probability, CUNY School of Professional Studies
+
 **Instructor:** Jason Bryer, Ph.D. | **Term:** Fall 2026
 
 ## Overview
@@ -31,11 +33,4 @@ Welch two-sample t-test, multiple linear regression, and robustness checks: vari
 NYC_HVI_Sampat ArcGIS feature layer: 2020 census tracts, satellite-derived land surface temperature, 2017 tree-canopy coverage, and American Community Survey median household income.
 
 ## Limitations
-This is an observational, cross-sectional, ecological study. The results describe associations at the tract level, not causal effects or individual-level relationships.# Urban Heat Inequality in New York City
-DATA 606 Final Project, CUNY School of Professional Studies, Fall 2026, by Sarah Abdelrahman.
-
-This project asks whether tree canopy and median household income are associated with land surface temperature across 2,190 NYC census tracts. Low-canopy tracts were 0.39 °C hotter on average. Canopy stayed significant in every check, while the income result was weaker.
-
-**Files:** `DATA606_Final_Project_NYC_Urban_Heat.Rmd` (code), `.html` (report with interactive maps, download and open in a browser), slides (.pptx), abstract (.pdf), and the data (`nyc_heat_tracts_snapshot.csv`, `nyc_heat_tracts_geometry.geojson`).
-
-**Data:** NYC_HVI_Sampat ArcGIS layer (2020 tracts, 2017 canopy, ACS income).
+This is an observational, cross-sectional, ecological study. The results describe associations at the tract level, not causal effects or individual-level relationships.
