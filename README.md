@@ -2,8 +2,7 @@
 ### Tree Canopy, Neighborhood Income, and Land Surface Temperature
 
 **Author:** Sarah Abdelrahman
-
-**Course:** DATA 606 – Statistics and Probability, CUNY School of Professional Studies
+**Course:** DATA 606 – Statistics and Probability, CUNY School of Professional Studies  
 **Instructor:** Jason Bryer, Ph.D. | **Term:** Fall 2026
 
 ## Overview
